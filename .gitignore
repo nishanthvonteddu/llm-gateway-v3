@@ -1,0 +1,19 @@
+# Secrets
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Databases / local state
+*.db
+*.db.bak
+
+# OS
+.DS_Store
+
+# Agent session data
+agent6/sessions/
