@@ -1,0 +1,17 @@
+[project]
+name = "llm-gateway"
+version = "0.1.0"
+description = "LLM gateway service"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.27",
+    "httpx>=0.27",
+    "python-dotenv>=1.0",
+    "pydantic>=2.6",
+    "jsonschema>=4.21",
+    "ddgs>=9.14.4",
+    "tavily-python>=0.7.25",
+    "crawl4ai>=0.8.9",
+    "mcp>=1.27.2",
+]
