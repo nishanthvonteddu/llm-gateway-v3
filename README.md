@@ -26,3 +26,82 @@ The server reads `../.env` (parent directory) for keys — same `.env` as V1 and
 
 ---
 
+## V3 in one minute
+
+V3 is V2 with a **router pool** in front. Same seven worker providers, same MCP server, same agentic code paths. The new thing is a separate set of small/fast LLMs whose only job is to classify each incoming request and decide which tier of worker should handle it.
+
+| Tier | Estimated tokens | Worker order |
+|---|---|---|
+| **TINY**  | < 1,000 | github → openrouter → groq → nvidia → cerebras → gemini → ollama |
+| **LARGE** | 1,000 – 8,000 | gemini → groq → nvidia → cerebras → github → openrouter → ollama |
+| **HUGE**  | > 8,000 | **503** — input too large, use Summarizer Agent (V7, future) |
+
+The router's input is **bounded**: it receives `{token_count, 800-char sample}` and emits a single word (TINY / LARGE / HUGE). It never sees the worker's system prompt, tools, schema, or earlier turns. The separation-of-concerns wall is enforced in code, not by convention.
+
+If you don't pass `auto_route`, V3 behaves identically to V2. The router is opt-in and never load-bearing for a worker call to succeed.
+
+---
+
+## Python client
+
+```python
+from client import LLM, ask
+llm = LLM()  # defaults to http://localhost:8101
+
+# 1) Plain V2-style call — no routing, no surprises
+text = ask("Hello in 3 words")
+text = llm.chat("Explain transformers in 2 sentences")["text"]
+
+# 2) Auto-routed call (cognitive layer = perception)
+result = llm.chat(
+    "What is the capital of France?",
+    auto_route="perception",
+)
+print(result["text"])
+print(result["router_decision"])
+# {
+#   "role": "perception",
+#   "tier": "TINY",
+#   "estimated_tokens": 15,
+#   "router_provider": "cerebras",
+#   "router_model": "llama3.1-8b",
+#   "router_latency_ms": 84,
+#   "chosen_worker_provider": "github",
+#   "chosen_worker_model": "openai/gpt-4.1-mini",
+#   "fallback_used": false
+# }
+
+# 3) Memory layer routing — summarizing retrieved facts
+result = llm.chat(
+    f"Summarize for relevance to '{query}':\n\n{retrieved_chunk}",
+    auto_route="memory",
+)
+
+# 4) Decision layer routing — planning the next step
+result = llm.chat(
+    plan_state_serialized,
+    auto_route="decision",
+)
+
+# 5) Explicit provider beats auto_route (debugging escape hatch)
+result = llm.chat(
+    "Hello",
+    auto_route="perception",       # logged but ignored
+    provider="g",                  # gemini wins
+)
+assert result["router_decision"] is None
+
+# 6) All V2 features still work — tools, caching, reasoning, structured output
+result = llm.chat(
+    messages=[{"role": "user", "content": "What is 7+5? Use the add tool."}],
+    tools=[{"name":"add","description":"a+b",
+            "input_schema":{"type":"object","properties":{"a":{"type":"number"},"b":{"type":"number"}},"required":["a","b"]}}],
+    tool_choice="auto",
+    auto_route="decision",          # routes via cognitive-layer hint
+)
+```
+
+The client lives in [client.py](client.py). Copy it into any project, or just use HTTP.
+
+---
+
