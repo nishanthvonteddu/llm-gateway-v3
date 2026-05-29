@@ -105,3 +105,109 @@ The client lives in [client.py](client.py). Copy it into any project, or just us
 
 ---
 
+## HTTP API
+
+### `POST /v1/chat` — make a call
+
+All V2 fields still work. The one new field:
+
+```jsonc
+{
+  "prompt": "Hello",
+  "messages": [{"role": "user", "content": "Hello"}],
+  "system": "You are helpful.",
+  "provider": "g",                  // explicit wins over auto_route
+  "model": "gemini-3.1-flash-lite",
+  "max_tokens": 2048,
+  "temperature": 0.7,
+  "stream": false,
+  "tools": [...],
+  "tool_choice": "auto",
+  "cache_system": true,
+  "reasoning": "medium",
+  "response_format": {"type":"json_schema","schema":{...}},
+
+  "auto_route": "perception"        // NEW in V3: "perception" | "memory" | "decision"
+}
+```
+
+Response adds a `router_decision` field when routing happened:
+
+```jsonc
+{
+  "provider": "gemini",
+  "model": "gemini-3.1-flash-lite",
+  "text": "...",
+  "tool_calls": [],
+  "stop_reason": "end_turn",
+  "input_tokens": 1240,
+  "output_tokens": 87,
+  "cache_creation_input_tokens": 0,
+  "cache_read_input_tokens": 0,
+  "latency_ms": 1834,
+  "tool_call_dialect": "native",
+  "reasoning_applied": false,
+  "parsed": null,
+  "attempted": [],
+  "router_decision": {
+    "role": "perception",
+    "tier": "LARGE",
+    "estimated_tokens": 1240,
+    "router_provider": "groq",
+    "router_model": "llama-3.3-70b-versatile",
+    "router_latency_ms": 243,
+    "chosen_worker_provider": "gemini",
+    "chosen_worker_model": "gemini-3.1-flash-lite",
+    "fallback_used": false
+  }
+}
+```
+
+`router_decision` is `null` for plain calls (no `auto_route`) or calls with an explicit `provider`.
+
+Errors: `502` if a specific provider failed (with `provider` set), `503` if all providers were unavailable, **`503` with `error: "input exceeds 8000 tokens"`** when the router classifies HUGE.
+
+### `GET /v1/routers` — **NEW in V3**
+
+Returns the router pool: configured providers, failover order, per-router live rate-state, today's stats, the tier-to-worker mapping table.
+
+```bash
+curl -s http://localhost:8101/v1/routers | python3 -m json.tool
+```
+
+### `GET /v1/providers`
+Worker pool — providers, default models, shortcut keys, rate limits.
+
+### `GET /v1/capabilities`
+Worker capability matrix (tools/caching/reasoning/structured/parallel_tools per current model).
+
+### `GET /v1/status`
+Worker pool live state (RPM/RPD/cooldown). Router pool state lives under `/v1/routers`.
+
+### `GET /v1/calls?limit=100&provider=&status=`
+Recent call log. **V3 adds two fields per row:** `call_role` (`worker` | `router_perception` | `router_memory` | `router_decision`) and `router_decision` (the tier label that was emitted, or the literal `"fallback"` / `"error"` / `"unparseable"`).
+
+### `GET /` and `GET /help`
+Dashboard (two grids — worker pool on top, router pool below) and help page.
+
+---
+
+## The router pool — what it is and why it exists
+
+The course's Session 6 architecture has four cognitive layers — **Perception → Memory → Decision → Action**. The first three all need an LLM to do their work, and which LLM is right for the job depends on what kind of work it is. A simple "what's the capital of France?" perception step doesn't need Gemini 2.5; a 5,000-token memory digest does. Without routing, you either over-pay on small queries or under-perform on big ones.
+
+V3 puts a tiny LLM in front of those three layers whose only job is to look at incoming work and decide which tier of worker should handle it. Those tiny LLMs are the **router pool**:
+
+| Provider | Router model | Size | Speed | Notes |
+|---|---|---|---|---|
+| **Cerebras** | `llama3.1-8b` | 8B | ~2,200 tok/s | ⚠️ **deprecates May 27, 2026** — must swap before then. Override via `ROUTER_CEREBRAS_MODEL`. |
+| **Groq** | `llama-3.3-70b-versatile` | 70B | ~275 tok/s | strong classifier; separate per-model quota from Groq's worker (`openai/gpt-oss-120b`) |
+| **NVIDIA NIM** | `nvidia/llama-3.1-nemotron-nano-8b-v1` | 8B | NIM rate | small, reasoning-tuned |
+| **GitHub Models** | `microsoft/Phi-4-mini-instruct` | 3.8B | fast | smallest tier, last fallback |
+
+The four sizes (120B-class Groq, 8B Cerebras / NVIDIA, 4B GitHub) are a deliberate spread. When the heavy ones are rate-limited, the small ones stay alive — there's always a router that can serve.
+
+The router pool has its **own rate state** (`RouterPool` in [router.py](router.py)), its **own dashboard section**, its **own quota counters**. Router calls and worker calls are logged with distinct `call_role` markers so you can audit routing activity separately from worker activity. Crucially, on every router provider we use, the underlying API meters per-model, so a router call to `llama-3.3-70b` on Groq does **not** burn the worker's `gpt-oss-120b` RPM. The quotas are physically separate at the upstream.
+
+---
+
