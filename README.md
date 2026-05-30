@@ -211,3 +211,89 @@ The router pool has its **own rate state** (`RouterPool` in [router.py](router.p
 
 ---
 
+## The separation-of-concerns wall
+
+This is the central design idea of V3. State it once and the rest of the architecture follows:
+
+> **The router never sees the worker's prompt, system, tools, schema, or earlier turns. It receives a token estimate and a sample. By construction, it cannot leak agentic context into routing logic.**
+
+Concretely, when the gateway sends a request to a router LLM, the payload is:
+
+```jsonc
+{
+  "token_count": 2430,
+  "sample": "<first 400 chars of user content>\n...\n<last 400 chars of user content>"
+}
+```
+
+And the router's prompt is:
+
+```
+You are a routing classifier. Given a token_count and a content sample,
+output exactly one of: TINY, LARGE, or HUGE.
+
+Rules:
+- TINY: token_count below 1000 with simple factual content.
+- LARGE: token_count between 1000 and 8000, OR token_count below 1000
+        but content is dense (code, base64, multilingual, technical).
+- HUGE: token_count above 8000.
+
+Output the single word and nothing else.
+```
+
+That's the entire router-world contract. It doesn't know what tools are available, what the agent is doing, what the worker's output schema looks like, or even what role it's classifying for. It just looks at size and structure and emits one word.
+
+This matters because:
+
+1. **The router cannot be confused by agentic state.** Long system prompts, exotic tool definitions, multi-turn histories — none of it reaches the router. It can never make a worse decision because the worker's setup is weird.
+2. **Routing decisions are deterministic given inputs.** The same `{token_count, sample}` produces the same tier — useful for caching, replay, and debugging.
+3. **You can swap the router pool independently.** Want to test a different router model, or replace the LLM router with a Python function? Change [main.py:_classify_tier()](main.py) — the worker code doesn't know or care.
+4. **Students can read the code and verify the wall holds.** `_classify_tier()` physically constructs the bounded envelope; the router providers never receive anything else. The principle is enforced in 30 lines.
+
+---
+
+## The tier table — how thresholds were picked
+
+| Tier | Token range | Why this threshold |
+|---|---|---|
+| TINY | < 1,000 | Small fast workers (gpt-4.1-mini, gpt-oss-120b on Groq) handle this competently. No reason to wake up Gemini's long-context machinery. |
+| LARGE | 1,000 – 8,000 | Past 1K tokens, smaller models start dropping coherence. Below 8K, free-tier Gemini handles it well. The lower bound is the load-bearing one — drop it from 1,000 to 200 and you'll over-route to Gemini; raise it to 4,000 and you'll under-serve work that needs a real model. |
+| HUGE | > 8,000 | Free-tier Gemini flash-lite-preview can technically accept up to 1M context but degrades in quality past ~32K, and most other free workers are capped at 8K-100K. Rather than pretend, V3 returns 503 with a clear "use Summarizer Agent" hint. |
+
+The 1K elbow is the one we'd revisit if free-tier model behavior shifts. The 8K ceiling is set by what free-tier Gemini does well, not by what it claims.
+
+### Token estimator
+
+V3 uses `len(text.split()) * 1.4` — words × 1.4. Intentionally rough:
+
+- For English prose, within ~10% of `tiktoken cl100k_base`. Fast (microseconds), no dependency.
+- For code, base64, CJK, or minified JSON, can be off by 30–100%. The router's content sample handles those cases — when the count is unreliable, the sample shows the structure and the router LLM upgrades the tier.
+- Estimator output is informational. The threshold elbows (1,000 / 8,000) have wide tolerance — a 20% miscount near a threshold doesn't flip the routing decision.
+
+If you want exact tokenization, override `_estimate_tokens()` in [main.py](main.py). The interface is `(text: str) -> int`.
+
+---
+
+## Worker pool — providers and shortcut keys
+
+Same seven providers as V2; two default models changed:
+
+| Shortcut | Provider | Default model (V3) | Free tier (RPM / RPD) |
+|---|---|---|---|
+| `o`, `oll` | Ollama (local) | env-controlled (e.g. `gemma4:31b`) | unlimited |
+| `g`, `gem` | Gemini | `gemini-3.1-flash-lite` | 15 / 1,000 |
+| `n`, `nv` | NVIDIA NIM | `deepseek-ai/deepseek-v3.2` | 40 / — |
+| `gr` | Groq | **`openai/gpt-oss-120b`** *(was `llama-3.3-70b-versatile` in V2)* | 30 / 1,000 |
+| `c`, `cer` | Cerebras | **`zai-glm-4.7`** *(was `qwen-3-235b-a22b-instruct-2507`)* | 30 / — (1M tokens/day, 8K ctx cap) |
+| `or`, `opr` | OpenRouter | `nvidia/nemotron-3-super-120b-a12b:free` | 20 / 50 (per free model) |
+| `gh`, `ghb` | GitHub Models | `openai/gpt-4.1-mini` | 10–15 / 50–150, 8K in / 4K out |
+
+**Why the two changes:**
+
+- **Cerebras: `qwen-3-235b-a22b-instruct-2507` deprecates May 27, 2026.** Cerebras's currently-active free model on the test account that does long-context work well is `zai-glm-4.7` (355B). It's bigger but Cerebras's wafer-scale hardware runs it at ~1,000 tok/s, fast enough for worker calls.
+- **Groq: `llama-3.3-70b-versatile` migrated to the router pool.** Groq's worker slot is now `openai/gpt-oss-120b`, which has the `reasoning_effort` knob and handles deeper reasoning tasks. The 70B Llama gets reused as a Groq router model where its size/speed balance suits classification work.
+
+Failover order (worker pool) is configurable via `LLM_ORDER` env. Default: `ollama,gemini,nvidia,groq,cerebras,openrouter,github`.
+
+---
+
