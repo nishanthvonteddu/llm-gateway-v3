@@ -297,3 +297,125 @@ Failover order (worker pool) is configurable via `LLM_ORDER` env. Default: `olla
 
 ---
 
+## How routing actually works, step by step
+
+When `auto_route` is set and `provider` is not:
+
+1. **Estimate token count** of the user prompt: `len(text.split()) * 1.4`.
+2. **Short-circuit HUGE:** if estimate > 8,000, skip the router call entirely and 503 the request with a clear message. Saves a router call on inputs that can't be served anyway.
+3. **Build the envelope:** `{token_count: <int>, sample: <first 400 chars + "..." + last 400 chars>}`. Capped at ~800 chars regardless of input size.
+4. **Pick a router provider** by walking `ROUTER_ORDER` (default `cerebras,groq,nvidia,github`), skipping any that are in cooldown or rate-limited.
+5. **Call the router LLM** with the fixed prompt above, `max_tokens=8`, `temperature=0`. Should return one word.
+6. **Parse the response:** scan for `TINY` / `LARGE` / `HUGE` (case-insensitive). First match wins.
+7. **If router LLM fails or returns unparseable text** (e.g. Cerebras `queue_exceeded`, a 429, or a refusal): log the failure, fall through to the **next router provider**. Repeat steps 4-6.
+8. **If every router fails:** fall back to the **deterministic token-count rule** (`_tier_from_count()`) — same thresholds, no LLM in the loop. Routing is best-effort; it never blocks a worker call.
+9. **Map tier to worker failover order** via the `TIER_TO_ORDER` table in [main.py](main.py).
+10. **Dispatch to the worker pool** using V2's normal `Router.pick()` machinery (capability filtering, rate limits, cooldowns, etc.).
+11. **Log both calls** to SQLite — the router call with `call_role="router_<role>"` and the tier in `router_decision`; the worker call with `call_role="worker"` and the chosen tier in `router_decision` for cross-reference.
+12. **Return the worker response** enriched with the `router_decision` block so the caller can see what the router decided.
+
+If `auto_route` is set AND `provider` is set, the explicit provider wins — the router pool is skipped entirely. This is the debugging escape hatch.
+
+If `auto_route` is not set, V3 behaves like V2 — no router call, no `router_decision` in the response.
+
+---
+
+## Configuration
+
+Edit `EAGV3/.env` (or `../.env` relative to the gateway dir):
+
+```bash
+# Worker provider keys — same as V1/V2
+GEMINI_API_KEY=...
+GEMINI_MODEL=gemini-3.1-flash-lite
+
+NVIDIA_API_KEY=...
+NVIDIA_MODEL=deepseek-ai/deepseek-v3.2
+
+GROQ_API_KEY=...
+GROQ_MODEL=openai/gpt-oss-120b              # V3 default (was llama-3.3-70b-versatile in V2)
+
+CEREBRAS_API_KEY=...
+CEREBRAS_MODEL=zai-glm-4.7                  # V3 default (was qwen-3-235b-a22b-instruct-2507)
+
+OPEN_ROUTER_API_KEY=...
+OPENROUTER_MODEL=nvidia/nemotron-3-super-120b-a12b:free
+
+GITHUB_ACCESS_TOKEN=...
+GITHUB_MODEL=openai/gpt-4.1-mini
+
+OLLAMA_URL=http://localhost:11434
+OLLAMA_MODEL=gemma4:31b                     # only loaded if OLLAMA_MODEL is set
+
+# Worker failover order
+LLM_ORDER=ollama,gemini,nvidia,groq,cerebras,openrouter,github
+
+# V3 router pool config
+ROUTER_ORDER=cerebras,groq,nvidia,github
+ROUTER_CEREBRAS_MODEL=llama3.1-8b           # ⚠️ deprecates May 27 2026 — update before then
+ROUTER_GROQ_MODEL=llama-3.3-70b-versatile
+ROUTER_NVIDIA_MODEL=nvidia/llama-3.1-nemotron-nano-8b-v1
+ROUTER_GITHUB_MODEL=microsoft/Phi-4-mini-instruct
+
+GATEWAY_V3_PORT=8101
+```
+
+Any router provider whose `*_API_KEY` is missing is silently skipped — V3 still works with whatever subset of router providers is available. If all four router keys are missing, every auto-routed call falls back to the deterministic token-count rule.
+
+---
+
+## Common usage patterns by cognitive layer
+
+**Perception** — extracting structured info from a user message:
+```python
+result = llm.chat(
+    user_message,
+    auto_route="perception",
+    response_format={"type":"json_schema","schema":Intent.model_json_schema()},
+)
+intent = Intent.model_validate(result["parsed"])
+```
+
+**Memory** — summarizing a retrieved chunk for relevance:
+```python
+result = llm.chat(
+    f"Given the query '{q}', what's relevant in this passage?\n\n{passage}",
+    auto_route="memory",
+)
+# router upgrades to LARGE if the passage is dense or long, TINY if it's short
+```
+
+**Decision** — planning the next step from current state:
+```python
+result = llm.chat(
+    f"Current plan state:\n{plan.model_dump_json()}\n\nWhat's the next action?",
+    auto_route="decision",
+    tools=available_tools,
+    tool_choice="auto",
+)
+```
+
+**Verifier (not yet a router-routed slot in V3)** — pass through V2's structured-output path:
+```python
+verdict = llm.chat(
+    verifier_prompt,
+    response_format={"type":"json_schema","schema":Verdict.model_json_schema()},
+    # no auto_route — verifier router slot will arrive in a later version
+)
+```
+
+**Override the router when you know better:**
+```python
+# I know this is a coding task, force Groq's gpt-oss-120b
+result = llm.chat(code_question, provider="gr")    # auto_route ignored if set
+```
+
+**Watch what's happening in the dashboard:**
+```bash
+open http://localhost:8101
+```
+
+The dashboard shows worker pool and router pool side-by-side, with router activity rendered in purple to make the separation visually obvious. Recent calls table flags each row with a `Role` column (worker / rt:perception / rt:memory / rt:decision) and a `Tier` column showing what the router decided.
+
+---
+
